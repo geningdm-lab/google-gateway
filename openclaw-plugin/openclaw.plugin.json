@@ -1,0 +1,24 @@
+{
+  "id": "google-gateway-approvals",
+  "name": "Google gateway approvals",
+  "description": "Handles google-gateway approval buttons (callback namespace gw) without the agent.",
+  "categories": ["other"],
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "socket": {
+        "type": "string",
+        "description": "The gateway's unix socket. /run/google-gateway/api.sock when omitted."
+      },
+      "profiles": {
+        "type": "object",
+        "description": "Telegram user id -> gateway profile. Taps from anyone else are refused.",
+        "additionalProperties": { "type": "string" }
+      }
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "google-gateway-approvals",
+  "version": "0.1.0",
+  "private": true,
+  "description": "google-gateway approval buttons handled in OpenClaw without the agent",
+  "type": "module",
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.12.2",
+      "minGatewayVersion": "2026.12.2"
+    },
+    "build": {
+      "openclawVersion": "2026.12.2",
+      "pluginSdkVersion": "2026.12.2"
+    }
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.12.2"
+  }
+}
