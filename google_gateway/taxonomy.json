@@ -1,0 +1,45 @@
+{
+  "_comment": "Default labels the gateway may put on mail. Exactly one Area/* per message; an Area already on a message wins. Everything else is refused. Override with the module's taxonomyFile.",
+  "areas": [
+    "Area/People",
+    "Area/Family",
+    "Area/Work",
+    "Area/Work/Tabby",
+    "Area/Work/Vacancies",
+    "Area/Work/Interviews",
+    "Area/Work/Freelance",
+    "Area/Finance",
+    "Area/Finance/Receipts",
+    "Area/Finance/Statements",
+    "Area/Finance/Transactions",
+    "Area/Finance/Invoices",
+    "Area/Government",
+    "Area/Travel",
+    "Area/Health",
+    "Area/Purchases",
+    "Area/Infrastructure",
+    "Area/Accounts",
+    "Area/Newsletters",
+    "Area/Archive"
+  ],
+  "flags": [
+    "Security",
+    "Action/Reply",
+    "Action/Review",
+    "Action/Waiting",
+    "Action/Deadline"
+  ],
+  "_protected": "Mail with these areas or flags is never archived, by the classifier or by a filter.",
+  "protected_areas": [
+    "Area/Finance",
+    "Area/Finance/Transactions",
+    "Area/Finance/Invoices"
+  ],
+  "protected_flags": [
+    "Security",
+    "Action/Reply",
+    "Action/Review",
+    "Action/Waiting",
+    "Action/Deadline"
+  ]
+}
