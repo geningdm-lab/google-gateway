@@ -10,7 +10,7 @@ type Config = { socket?: string; profiles?: Record<string, string> };
 type TapContext = {
   senderId?: string;
   callback: { payload: string };
-  respond: { reply: (params: { text: string }) => Promise<void> };
+  respond: { reply: (params: { text: string }) => Promise<void>; clearButtons: () => Promise<void> };
 };
 
 function post(socket: string, path: string, body: unknown): Promise<{ status: number; data: { error?: string } }> {
@@ -63,6 +63,8 @@ export default definePluginEntry({
           await ctx.respond.reply({ text: "Эта кнопка не для тебя или устарела." });
           return { handled: true };
         }
+        // Remove the buttons at once, so a second tap cannot reach an answered request.
+        await ctx.respond.clearButtons().catch(() => {});
         try {
           const { status, data } = await post(socket, `/v1/${profile}/approvals/${id}`, {
             approve: action === "a",

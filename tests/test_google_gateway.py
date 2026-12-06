@@ -136,6 +136,7 @@ class Base(unittest.TestCase):
         self.profile = Profile("dima", {"account": "dima@example.com", "main_agent": "dima",
                                         "telegram_user_id": DIMA}, TAXONOMY, self.store,
                                self.google, self.openclaw, self.bot, clock=lambda: 1000.0)
+        self.profile.spawn = lambda work: work()
 
 
 class PolicyTests(unittest.TestCase):
@@ -313,6 +314,19 @@ class ApprovalTests(Base):
         self.assertIn("filter1", self.store.read()["owned_filters"])
         with self.assertRaises(PolicyError):
             self.profile.decide(approval_id, True, code)
+
+    def test_backfill_runs_after_the_answer(self):
+        self.google.messages["m1"] = gmail_message("m1", ["INBOX"], sender="news@booking.com")
+        deferred = []
+        self.profile.spawn = deferred.append
+        approval_id = self.profile.propose_filter(
+            {"criteria": {"from": "booking.com"}, "label": "Area/Travel", "archive": True}, True, "")["approval_id"]
+        answer = self.profile.decide(approval_id, True, self.code())
+        self.assertIn("применяю", answer["result"])
+        self.assertEqual(len(self.google.filters_created), 1)
+        self.assertEqual(len(deferred), 1, "the backfill waits for the background")
+        deferred[0]()
+        self.assertIn("применён к", self.bot.settled[-1])
 
     def test_three_wrong_codes_cancel_the_request(self):
         approval_id = self.profile.propose_filter(

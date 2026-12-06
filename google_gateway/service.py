@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 
 from . import mail, policy
@@ -42,6 +43,8 @@ class Profile:
         self.openclaw = openclaw
         self.bot = bot
         self.clock = clock
+        # Slow follow-up work (filter backfill) runs off the request, so a tap gets an answer at once.
+        self.spawn = lambda work: threading.Thread(target=work, daemon=True).start()
         self._label_ids = {}
 
     # Labels
@@ -415,11 +418,14 @@ class Profile:
             except Exception as error:
                 log.exception("%s: approved %s failed", self.name, pending["kind"])
                 result = f"Не получилось: {error}"
+        self._settle(pending, result)
+        return {"result": result}
+
+    def _settle(self, pending, result):
         try:
             self.bot.settle(self.chat_id, pending["telegram_message_id"], result)
         except Exception:
             log.exception("%s: could not update the approval message", self.name)
-        return {"result": result}
 
     def _execute(self, pending):
         payload = pending["payload"]
@@ -437,8 +443,22 @@ class Profile:
             created = self.google.create_filter(spec["criteria"], add, remove)
             with self.store.update() as state:
                 state["owned_filters"][created["id"]] = {**spec, "at": self.clock()}
-            applied = self._apply_filter(spec) if payload["apply_existing"] else 0
-            return f"Фильтр создан, к старой почте применён к {applied} письмам"
+            log.info("%s: created filter %s (%s)", self.name, created["id"], spec["label"])
+            if not payload["apply_existing"]:
+                return "Фильтр создан"
+
+            def backfill():
+                try:
+                    applied = self._apply_filter(spec)
+                    result = f"Фильтр создан, к старой почте применён к {applied} письмам"
+                except Exception as error:
+                    log.exception("%s: backfill of filter %s failed", self.name, created["id"])
+                    result = f"Фильтр создан, но к старой почте применить не получилось: {error}"
+                log.info("%s: filter %s: %s", self.name, created["id"], result)
+                self._settle(pending, result)
+
+            self.spawn(backfill)
+            return "Фильтр создан, применяю к старой почте…"
         raise ValueError(f"unknown approval kind {pending['kind']}")
 
     def _apply_filter(self, spec):
