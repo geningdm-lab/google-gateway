@@ -102,6 +102,37 @@ Commands (as root, the wrapper drops to `google-gw`):
 
 The OAuth app must be **published**: in Testing, refresh tokens die after 7 days.
 
+## OpenClaw plugin for approval buttons
+
+OpenClaw hands a tap on a button it did not send to the agent as plain text
+(`callback_data: gw:a:<id>:<code>`), which would show the agent the code.
+`openclaw-plugin/` claims the `gw` callback namespace instead: a tap on
+"Разрешить" (`gw:a:<id>:<code>`) or "Отклонить" (`gw:r:<id>`) goes from the
+plugin straight to `POST /v1/<profile>/approvals/<id>` on the socket, and the
+agent never sees it. On success the gateway edits the prompt to the result;
+on an error the plugin replies in the chat.
+
+Config maps the Telegram user id of whoever may tap to their gateway profile;
+taps from anyone else are refused. Install it from a local directory the
+OpenClaw user can read, then restart OpenClaw:
+
+```json
+{
+  "plugins": {
+    "load": { "paths": ["/var/lib/openclaw/plugins/google-gateway-approvals"] },
+    "entries": {
+      "google-gateway-approvals": {
+        "enabled": true,
+        "config": { "profiles": { "123": "alice" } }
+      }
+    }
+  }
+}
+```
+
+`socket` overrides `/run/google-gateway/api.sock`. The OpenClaw user must be
+in `socketGroup`.
+
 ## Development
 
 Standard library only. `nix flake check` builds the package, runs the tests
