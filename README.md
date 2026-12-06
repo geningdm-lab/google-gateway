@@ -76,7 +76,7 @@ Unix socket `/run/google-gateway/api.sock`, group-readable by the agents.
 
 ```nix
 {
-  inputs.google-gateway.url = "github:geningdm-lab/google-gateway/v0.1.0";
+  inputs.google-gateway.url = "github:geningdm-lab/google-gateway/v0.1.1";
 
   # in a host
   imports = [ google-gateway.nixosModules.default ];
