@@ -129,7 +129,8 @@ def card(message):
     }
 
 
-def build_draft(sender, to, subject, body, cc=None, reply_headers=None):
+def build_message(sender, to, subject, body, cc=None, reply_headers=None, attachments=()):
+    """RFC 822 bytes. attachments: (filename, mime_type, data) each."""
     msg = email.message.EmailMessage()
     msg["From"] = sender
     msg["To"] = ", ".join(to)
@@ -142,7 +143,14 @@ def build_draft(sender, to, subject, body, cc=None, reply_headers=None):
             msg["In-Reply-To"] = original
             msg["References"] = (reply_headers.get("references", "") + " " + original).strip()
     msg.set_content(body)
-    return base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    for filename, mime_type, data in attachments:
+        maintype, _, subtype = mime_type.partition("/")
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+    return msg.as_bytes()
+
+
+def build_draft(sender, to, subject, body, cc=None, reply_headers=None):
+    return base64.urlsafe_b64encode(build_message(sender, to, subject, body, cc, reply_headers)).decode()
 
 
 def reply_target(h):

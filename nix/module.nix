@@ -67,7 +67,7 @@ in
     attachmentMaxMB = lib.mkOption {
       type = lib.types.ints.positive;
       default = 25;
-      description = "Largest attachment the gateway saves for the agents, in MiB.";
+      description = "Largest attachment the gateway saves for the agents, and the most files one draft may carry, in MiB.";
     };
     attachmentsMaxAge = lib.mkOption {
       type = lib.types.str;

@@ -4,6 +4,7 @@ before it leaves, so a bug elsewhere cannot send, trash or forward mail."""
 import base64
 import json
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -12,6 +13,7 @@ import urllib.request
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
+UPLOAD = "https://gmail.googleapis.com/upload/gmail/v1/users/me"
 DRIVE = "https://www.googleapis.com/drive/v3"
 
 # (method, URL pattern). Sending is only drafts/send, and the server calls it
@@ -29,6 +31,7 @@ ALLOWED = [
     ("POST", GMAIL + r"/settings/filters"),
     ("DELETE", GMAIL + r"/settings/filters/[A-Za-z0-9_-]+"),
     ("POST", GMAIL + r"/drafts"),
+    ("POST", UPLOAD + r"/drafts"),
     ("GET", GMAIL + r"/drafts/[A-Za-z0-9_-]+"),
     ("POST", GMAIL + r"/drafts/send"),
     ("GET", DRIVE + r"/files/[A-Za-z0-9_-]+"),
@@ -74,17 +77,21 @@ class Google:
             self._expires = time.time() + float(data.get("expires_in", 3600))
             return self._token
 
-    def call(self, method, url, params=None, body=None, raw=False):
+    def call(self, method, url, params=None, body=None, raw=False, content_type=None):
         if not any(m == method and pattern.match(url) for m, pattern in ALLOWED_RE):
             raise PermissionError(f"refused: {method} {url}")
         if params:
             url = url + "?" + urllib.parse.urlencode(params, doseq=True)
-        data = json.dumps(body).encode() if body is not None else None
+        if isinstance(body, bytes):
+            data = body
+        else:
+            data = json.dumps(body).encode() if body is not None else None
+            content_type = "application/json"
         for attempt in range(5):
             request = urllib.request.Request(url, data=data, method=method)
             request.add_header("Authorization", "Bearer " + self._access_token())
             if data is not None:
-                request.add_header("Content-Type", "application/json")
+                request.add_header("Content-Type", content_type)
             try:
                 with self.opener.open(request, timeout=60) as response:
                     payload = response.read()
@@ -168,8 +175,20 @@ class Google:
             message["threadId"] = thread_id
         return self.call("POST", GMAIL + "/drafts", body={"message": message})
 
+    def upload_draft(self, mime_bytes, thread_id=None):
+        """A draft too large for a JSON body (attachments): multipart upload,
+        metadata first, then the message itself."""
+        boundary = "gw" + secrets.token_hex(16)
+        metadata = {"message": {"threadId": thread_id}} if thread_id else {}
+        body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                f"{json.dumps(metadata)}\r\n--{boundary}\r\nContent-Type: message/rfc822\r\n\r\n").encode()
+        body += mime_bytes + f"\r\n--{boundary}--\r\n".encode()
+        return self.call("POST", UPLOAD + "/drafts", {"uploadType": "multipart"}, body=body,
+                         content_type=f"multipart/related; boundary={boundary}")
+
     def draft(self, draft_id):
-        return self.call("GET", f"{GMAIL}/drafts/{draft_id}", {"format": "metadata"})
+        # full: the approval prompt shows the body and lists the attachments.
+        return self.call("GET", f"{GMAIL}/drafts/{draft_id}", {"format": "full"})
 
     def send_draft(self, draft_id):
         return self.call("POST", GMAIL + "/drafts/send", body={"id": draft_id})

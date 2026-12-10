@@ -5,6 +5,8 @@ the main agent's requests cannot get past the taxonomy, archive protection,
 the API allowlist or the person's Telegram button."""
 
 import base64
+import email
+import email.policy
 import json
 import os
 import socket
@@ -18,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from google_gateway import mail, policy  # noqa: E402
-from google_gateway.google import ALLOWED_RE, GMAIL, Google, GoogleError  # noqa: E402
+from google_gateway.google import ALLOWED_RE, GMAIL, UPLOAD, Google, GoogleError  # noqa: E402
 from google_gateway.policy import PolicyError  # noqa: E402
 from google_gateway.server import Gateway, Handler, UnixServer  # noqa: E402
 from google_gateway.service import Profile  # noqa: E402
@@ -58,6 +60,7 @@ class FakeGoogle:
         self.sent = []
         self.drafts = {}
         self.created_labels = []
+        self.uploaded = []
         self.attachment_data = {}
 
     def create_label(self, name):
@@ -106,6 +109,14 @@ class FakeGoogle:
     def create_draft(self, raw, thread_id=None):
         self.drafts["d1"] = {"id": "d1", "message": gmail_message("m-draft", ["DRAFT"], subject="Re: Счёт")}
         return {"id": "d1"}
+
+    def upload_draft(self, mime_bytes, thread_id=None):
+        self.uploaded.append((mime_bytes, thread_id))
+        message = gmail_message("m-draft", ["DRAFT"], subject="Перевод")
+        message["payload"]["parts"].append({"partId": "1", "mimeType": "application/pdf", "filename": "перевод.pdf",
+                                            "body": {"attachmentId": "a", "size": 3 * 1024 * 1024}})
+        self.drafts["d2"] = {"id": "d2", "message": message}
+        return {"id": "d2"}
 
     def draft(self, draft_id):
         return self.drafts[draft_id]
@@ -235,6 +246,9 @@ class AllowlistTests(unittest.TestCase):
         self.assertFalse(allowed("DELETE", GMAIL + "/labels/Label_1"))
         self.assertFalse(allowed("PUT", GMAIL + "/labels/Label_1"))
         self.assertFalse(allowed("GET", GMAIL + "/messages/abc/attachments/../../profile"))
+        self.assertTrue(allowed("POST", UPLOAD + "/drafts"))
+        self.assertFalse(allowed("POST", UPLOAD + "/drafts/send"))
+        self.assertFalse(allowed("POST", UPLOAD + "/messages/send"))
 
 
 class LabelTests(Base):
@@ -332,6 +346,58 @@ class AttachmentTests(Base):
         with self.assertRaisesRegex(PolicyError, "not enabled"):
             self.profile.save_attachment("m1", "1")
         self.assertEqual(list(self.files.iterdir()), [])
+
+
+class OutgoingTests(Base):
+    def file(self, name, data, mime=None):
+        item = {"filename": name, "data_base64": base64.b64encode(data).decode()}
+        if mime:
+            item["mime_type"] = mime
+        return item
+
+    def test_draft_carries_files_as_mime_parts(self):
+        self.google.attachment_data = {"att1": b"%PDF-orig"}
+        self.google.messages["m1"] = with_attachments("m1", ("Договор.pdf", b"%PDF-orig", False))
+        reply = self.profile.create_draft("Перевод во вложении", to=["a@b.example"], attachments=[
+            self.file("../../перевод.docx", b"PK\x03\x04docx"),
+            self.file("notes.txt", b"hi", mime="text/plain; evil=1"),
+            {"message_id": "m1", "part": "1"},
+        ])
+        self.assertEqual([(a["filename"], a["mime_type"]) for a in reply["attachments"]], [
+            ("перевод.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            ("notes.txt", "text/plain"), ("Договор.pdf", "application/pdf")])
+        raw, _ = self.google.uploaded[0]
+        message = email.message_from_bytes(raw, policy=email.policy.default)
+        self.assertEqual(message.get_content_type(), "multipart/mixed")
+        self.assertEqual(message.get_body().get_content().strip(), "Перевод во вложении")
+        parts = list(message.iter_attachments())
+        self.assertEqual([p.get_filename() for p in parts], ["перевод.docx", "notes.txt", "Договор.pdf"])
+        self.assertEqual(parts[0].get_content(), b"PK\x03\x04docx")
+        self.assertEqual(parts[2].get_content(), b"%PDF-orig")
+
+    def test_without_files_the_draft_is_plain(self):
+        self.profile.create_draft("hi", to=["a@b.example"])
+        self.assertEqual(self.google.uploaded, [])
+
+    def test_refusals(self):
+        self.profile.attachment_max_bytes = 10
+        with self.assertRaisesRegex(PolicyError, "more than 10 bytes"):
+            self.profile.create_draft("x", to=["a@b.example"],
+                                      attachments=[self.file("a.bin", b"123456"), self.file("b.bin", b"123456")])
+        for bad, reason in (([{"filename": "a", "data_base64": "не base64"}], "not base64"),
+                            ([self.file("a", b"")], "empty"),
+                            ([self.file("a", b"1")] * 11, "up to 10"),
+                            ("/etc/passwd", "must be a list"),
+                            ([{"path": "/var/lib/google-gateway/dima/google-token.json"}], "not base64|empty")):
+            with self.assertRaisesRegex(PolicyError, reason):
+                self.profile.create_draft("x", to=["a@b.example"], attachments=bad)
+        self.assertEqual(self.google.uploaded, [])
+
+    def test_the_approval_lists_the_files(self):
+        self.profile.create_draft("x", to=["a@b.example"], attachments=[self.file("a.pdf", b"%PDF")])
+        self.profile.request_send("d2")
+        text = self.bot.asked[-1][1]
+        self.assertIn("Вложения:\n- перевод.pdf (3.0 МБ)", text)
 
 
 class PollTests(Base):
@@ -523,6 +589,18 @@ class ServerTests(Base):
         status, reply = request("POST", "/v1/dima/messages/m2/attachments/1")
         self.assertEqual((status, Path(reply["path"]).read_bytes()), (200, b"%PDF"))
         self.assertEqual(request("POST", "/v1/dima/messages/m2/attachments/..%2F1")[0], 404)
+
+        big = {"body": "x", "to": ["a@b.example"],
+               "attachments": [{"filename": "big.bin", "data_base64": base64.b64encode(b"0" * 1_500_000).decode()}]}
+        status, reply = request("POST", "/v1/dima/drafts", big)
+        self.assertEqual((status, reply["attachments"][0]["size"]), (200, 1_500_000))
+        with socket.socket(socket.AF_UNIX) as sock:  # the size is refused before the body is read
+            sock.connect(str(path))
+            sock.sendall(b"PUT /v1/dima/rules HTTP/1.0\r\nContent-Length: 1100000\r\n\r\n")
+            raw = b""
+            while chunk := sock.recv(65536):
+                raw += chunk
+            self.assertIn(b"request too large", raw)
 
 
 class MailTests(unittest.TestCase):

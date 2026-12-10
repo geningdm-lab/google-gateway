@@ -75,11 +75,33 @@ Unix socket `/run/google-gateway/api.sock`, group-readable by the agents.
 | `PUT /v1/{p}/loops` `{loops: [{id, service, what, due}]}` | open loops for `relates_to` |
 | `GET /v1/{p}/filters`, `POST /v1/{p}/filters/propose` `{spec, apply_existing, reason}` | filters; a new one waits for approval |
 | `DELETE /v1/{p}/filters/{id}` | only filters the gateway created |
-| `POST /v1/{p}/drafts` `{body, to?, cc?, subject?, reply_to?}` | draft; replies go to the header address |
+| `POST /v1/{p}/drafts` `{body, to?, cc?, subject?, reply_to?, attachments?}` | draft; replies go to the header address; files see below |
 | `POST /v1/{p}/drafts/{id}/send` | asks for approval; sends if the draft is unchanged |
 | `POST /v1/{p}/approvals/{id}` `{approve, code}` | the owner's answer |
 | `POST /v1/{p}/drive/ask` `{file, question}` | the reader answers about a Drive file |
 | `GET /v1/{p}/status`, `POST /v1/{p}/poll` | state, poll now |
+
+### Files in a draft
+
+`attachments` is a list of up to 10 items, at most `attachmentMaxMB` in all:
+
+- `{filename, data_base64, mime_type?}`: a file the agent made, sent in the
+  request (requests to `drafts` may be up to 40 MB). The name is reduced to a
+  safe basename; without a valid `mime_type` it is guessed from the extension.
+- `{message_id, part}`: an attachment of received mail, as listed by
+  `GET .../attachments`, attached again without a trip through the disk.
+
+The gateway never reads a path the agent names, so a draft cannot pick up
+the gateway's own files. A draft with files is uploaded with
+`uploadType=multipart`. The send approval in Telegram lists every file with
+its size, so the owner sees what leaves.
+
+```sh
+jq -n --rawfile doc <(base64 -w0 translation.pdf) \
+  '{body: "Перевод во вложении", reply_to: "18c...", attachments: [{filename: "translation.pdf", data_base64: $doc}]}' |
+  curl -s --unix-socket /run/google-gateway/api.sock -H 'Content-Type: application/json' \
+    --data-binary @- http://gw/v1/alice/drafts
+```
 
 ## NixOS
 
@@ -98,7 +120,8 @@ Unix socket `/run/google-gateway/api.sock`, group-readable by the agents.
 
 Options: `readerAgent` (`mail-reader`), `openclawUrl`, `socketGroup`
 (`openclaw`), `pollMinutes`, `digestHour`, `timezone`, `taxonomyFile` (default
-`google_gateway/taxonomy.json`), `attachmentMaxMB` (25), `attachmentsMaxAge`
+`google_gateway/taxonomy.json`), `attachmentMaxMB` (25: the largest saved
+attachment, and all files of one draft together), `attachmentsMaxAge`
 (`7d`, systemd-tmpfiles age for saved attachments), `environmentFile`
 (`/var/lib/google-gateway/secrets.env`, needs `OPENCLAW_GATEWAY_PASSWORD`,
 `OPENCLAW_HOOKS_TOKEN`, `TELEGRAM_BOT_TOKEN`; the unit waits for it).

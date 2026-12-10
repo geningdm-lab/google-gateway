@@ -16,6 +16,7 @@ from .google import GoogleError
 from .policy import PolicyError
 
 log = logging.getLogger("google-gateway")
+MAX_UPLOAD_REQUEST = 40_000_000
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -61,7 +62,8 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
             length = int(self.headers.get("Content-Length") or 0)
             if length:
-                if length > 1_000_000:
+                # Drafts may carry attachments as base64 (25 MB of files is about 34 MB).
+                if length > (MAX_UPLOAD_REQUEST if name == "create_draft" else 1_000_000):
                     raise PolicyError("request too large")
                 body = json.loads(self.rfile.read(length))
             profile = None
@@ -150,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_create_draft(self, profile, args, query, body):
         return profile.create_draft(body["body"], body.get("to"), body.get("cc"),
-                                    body.get("subject"), body.get("reply_to"))
+                                    body.get("subject"), body.get("reply_to"), body.get("attachments"))
 
     def do_request_send(self, profile, args, query, body):
         return profile.request_send(args["id"])
