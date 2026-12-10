@@ -26,6 +26,8 @@ class Handler(BaseHTTPRequestHandler):
         ("GET", r"/v1/(?P<p>\w+)/search", "search"),
         ("POST", r"/v1/(?P<p>\w+)/ask", "ask"),
         ("POST", r"/v1/(?P<p>\w+)/labels", "labels"),
+        ("GET", r"/v1/(?P<p>\w+)/messages/(?P<id>[A-Za-z0-9]+)/attachments", "attachments"),
+        ("POST", r"/v1/(?P<p>\w+)/messages/(?P<id>[A-Za-z0-9]+)/attachments/(?P<part>[0-9.]+)", "save_attachment"),
         ("GET", r"/v1/(?P<p>\w+)/rules", "get_rules"),
         ("PUT", r"/v1/(?P<p>\w+)/rules", "put_rules"),
         ("PUT", r"/v1/(?P<p>\w+)/loops", "put_loops"),
@@ -121,6 +123,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_labels(self, profile, args, query, body):
         return profile.change_labels(body["message_id"], body.get("add", []), body.get("remove", []))
 
+    def do_attachments(self, profile, args, query, body):
+        return profile.attachments(args["id"])
+
+    def do_save_attachment(self, profile, args, query, body):
+        return profile.save_attachment(args["id"], args["part"])
+
     def do_get_rules(self, profile, args, query, body):
         state = profile.store.read()
         return {"rules": state["rules"], "loops": state["loops"]}
@@ -179,6 +187,12 @@ class Gateway:
         return result
 
     def _poll_loop(self):
+        # Off the start path: a slow Google must not hold up READY.
+        for profile in self.profiles.values():
+            try:
+                profile.ensure_labels()
+            except Exception:
+                log.exception("%s: could not check taxonomy labels", profile.name)
         while True:
             for profile in self.profiles.values():
                 try:

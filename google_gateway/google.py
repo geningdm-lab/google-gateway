@@ -1,6 +1,7 @@
 """The only code that talks to Google. Every call is checked against ALLOWED
 before it leaves, so a bug elsewhere cannot send, trash or forward mail."""
 
+import base64
 import json
 import re
 import threading
@@ -18,8 +19,10 @@ DRIVE = "https://www.googleapis.com/drive/v3"
 ALLOWED = [
     ("GET", GMAIL + r"/profile"),
     ("GET", GMAIL + r"/labels"),
+    ("POST", GMAIL + r"/labels"),
     ("GET", GMAIL + r"/messages"),
     ("GET", GMAIL + r"/messages/[A-Za-z0-9]+"),
+    ("GET", GMAIL + r"/messages/[A-Za-z0-9]+/attachments/[A-Za-z0-9_-]+"),
     ("POST", GMAIL + r"/messages/[A-Za-z0-9]+/modify"),
     ("GET", GMAIL + r"/history"),
     ("GET", GMAIL + r"/settings/filters"),
@@ -106,6 +109,11 @@ class Google:
     def labels(self):
         return self.call("GET", GMAIL + "/labels").get("labels", [])
 
+    def create_label(self, name):
+        return self.call("POST", GMAIL + "/labels", body={
+            "name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show",
+        })
+
     def search(self, query, limit=50):
         ids, token = [], None
         while len(ids) < limit:
@@ -126,6 +134,11 @@ class Google:
                                          "Message-ID", "References", "List-Unsubscribe",
                                          "Authentication-Results"]
         return self.call("GET", f"{GMAIL}/messages/{message_id}", params)
+
+    def attachment(self, message_id, attachment_id):
+        """The attachment's bytes."""
+        data = self.call("GET", f"{GMAIL}/messages/{message_id}/attachments/{attachment_id}").get("data", "")
+        return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
     def modify(self, message_id, add_ids, remove_ids):
         return self.call("POST", f"{GMAIL}/messages/{message_id}/modify",

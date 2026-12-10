@@ -1,16 +1,20 @@
 """One person's mailbox behind the gateway: polling, classifying, the main
 agent's requests, and approvals. See docs/runbooks/openclaw.md, "Google"."""
 
+import base64
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
 import threading
 import time
+from pathlib import Path
 
 from . import mail, policy
 from .openclaw import ASK_TASK, CLASSIFY_TASK
+from .google import GoogleError
 from .policy import PolicyError
 
 log = logging.getLogger("google-gateway")
@@ -37,6 +41,9 @@ class Profile:
         self.main_agent = config["main_agent"]
         self.chat_id = int(config["telegram_user_id"])
         self.fallback_days = int(config.get("fallback_days", 3))
+        # Downloaded attachments go to <attachments_dir>/<profile>/<message id>/, readable by the agents.
+        self.attachments_dir = config.get("attachments_dir")
+        self.attachment_max_bytes = int(float(config.get("attachment_max_mb", 25)) * 1024 * 1024)
         self.taxonomy = taxonomy
         self.store = store
         self.google = google
@@ -48,13 +55,32 @@ class Profile:
         self._label_ids = {}
 
     # Labels
+    def ensure_labels(self):
+        """Create the taxonomy labels missing in Gmail, parents first. Returns their names."""
+        existing = {label["name"]: label["id"] for label in self.google.labels()}
+        created = []
+        for name in sorted(self.taxonomy.labels - set(existing)):
+            try:
+                existing[name] = self.google.create_label(name)["id"]
+                created.append(name)
+                log.info("%s: created label %s", self.name, name)
+            except GoogleError as error:
+                if error.status != 409:
+                    raise
+                # Created meanwhile (by the person, or another thread): read the list again.
+                existing = {label["name"]: label["id"] for label in self.google.labels()}
+        self._label_ids = existing
+        return created
+
     def label_id(self, name):
         if name == policy.INBOX:
             return name
         if name not in self._label_ids:
             self._label_ids = {label["name"]: label["id"] for label in self.google.labels()}
+        if name not in self._label_ids and name in self.taxonomy.labels:
+            self.ensure_labels()
         if name not in self._label_ids:
-            raise PolicyError(f"label {name!r} does not exist in Gmail; create it there first")
+            raise PolicyError(f"label {name!r} does not exist in Gmail and is not in the taxonomy")
         return self._label_ids[name]
 
     def label_names(self, ids):
@@ -373,6 +399,60 @@ class Profile:
         answer = self._ask(question, f"<<<FILE {meta.get('name', '')}\n{content}\nFILE>>>")
         answer["file"] = {k: meta.get(k) for k in ("id", "name", "mimeType", "modifiedTime", "webViewLink")}
         return answer
+
+    # Attachments. The main agent gets the file itself, not a reader's summary:
+    # attachment content is untrusted like mail. Saving is kept apart from
+    # listing so it can move behind the reader without touching the rest.
+    def _attachment_message(self, message_id):
+        if message_id in self.store.read()["withheld"]:
+            raise PolicyError("this message is withheld for manual review")
+        return self.google.message(str(message_id), fmt="full")
+
+    def attachments(self, message_id):
+        return {"message_id": message_id, "attachments": mail.attachments(self._attachment_message(message_id)),
+                "max_bytes": self.attachment_max_bytes}
+
+    def attachment_bytes(self, message_id, part_id):
+        message = self._attachment_message(message_id)
+        part = mail.find_part(message, str(part_id))
+        if not part:
+            raise PolicyError(f"message {message_id} has no attachment {part_id!r}")
+        body = part.get("body", {})
+        if int(body.get("size", 0)) > self.attachment_max_bytes:
+            raise PolicyError(f"attachment is larger than {self.attachment_max_bytes} bytes")
+        if body.get("attachmentId"):
+            data = self.google.attachment(message["id"], body["attachmentId"])
+        else:
+            raw = body.get("data", "")
+            data = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        if len(data) > self.attachment_max_bytes:
+            raise PolicyError(f"attachment is larger than {self.attachment_max_bytes} bytes")
+        return part, data
+
+    def save_attachment(self, message_id, part_id):
+        if not self.attachments_dir:
+            raise PolicyError("attachment downloads are not enabled")
+        if not re.fullmatch(r"[A-Za-z0-9]+", str(message_id)):
+            raise PolicyError("bad message id")
+        part, data = self.attachment_bytes(message_id, part_id)
+        name = mail.safe_filename(part["filename"], f"attachment-{part_id}")
+        directory = Path(self.attachments_dir) / self.name / str(message_id)
+        for path in (directory.parent, directory):
+            path.mkdir(exist_ok=True, parents=True)
+            # Keep the setgid bit inherited from the attachments directory (it carries the agents'
+            # group down); asking for it again would clear it, since the gateway is not in that group.
+            os.chmod(path, 0o750 | (path.stat().st_mode & 0o2000))
+        target = directory / name
+        if target.exists() and target.read_bytes() != data:
+            stem, dot, ext = name.rpartition(".")
+            target = directory / (f"{stem}-{part_id}{dot}{ext}" if dot else f"{name}-{part_id}")
+        tmp = directory / f".{name}.part"
+        tmp.write_bytes(data)
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, target)
+        log.info("%s: saved attachment %s of %s (%d bytes)", self.name, part_id, message_id, len(data))
+        return {"path": str(target), "filename": part["filename"], "mime_type": part.get("mimeType", ""),
+                "size": len(data)}
 
     # Approvals
     def _request_approval(self, kind, payload, text, extra=None):

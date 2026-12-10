@@ -37,19 +37,26 @@ so a token or a guard flag the agent can read is no boundary.
   500 characters with links stripped, and a Gmail filter candidate.
 - **Main agent**: gets notable mail and a daily digest through OpenClaw's
   `/hooks/agent`, writes the reader's rules and the open-loops list, searches,
-  asks the reader questions and drafts replies. It never reads raw mail.
+  asks the reader questions and drafts replies. It never reads raw mail
+  bodies. It can save an attachment to disk and open the file itself: that
+  file is as untrusted as the mail it came with.
 - **Owner**: approves every send and every new Gmail filter. The gateway posts
   the request with buttons and a one-time code straight through the Bot API in
   the owner's chat with the agent; the agent learns the code only from the
   button tap (`callback_data: gw:a:<id>:<code>`) or the owner's words and
   relays it to `approvals`. Three wrong codes cancel the request.
 
+Labels: the gateway creates any taxonomy label missing in Gmail, at start
+and when it first needs one. It creates no other label and never renames or
+deletes one.
+
 Stable rules move into native Gmail filters: the reader proposes candidates,
 the gateway measures their coverage by search, the main agent picks, the
 owner approves. Filter actions are only "add a taxonomy label" and "skip the
 inbox": no forwarding, trash, mark-read or never-spam.
 
-Scopes: `gmail.modify`, `gmail.settings.basic`, `drive.readonly`. The gateway
+Scopes: `gmail.modify` (also covers creating labels and reading
+attachments), `gmail.settings.basic`, `drive.readonly`. The gateway
 further restricts calls to the method and URL list in `google_gateway/google.py`.
 
 ## API
@@ -62,6 +69,8 @@ Unix socket `/run/google-gateway/api.sock`, group-readable by the agents.
 | `GET /v1/{p}/search?q=<Gmail query>` | headers, labels, reader summaries, links |
 | `POST /v1/{p}/ask` `{message_ids, question}` | the reader answers about messages |
 | `POST /v1/{p}/labels` `{message_id, add, remove}` | labels within the taxonomy; recorded as a correction |
+| `GET /v1/{p}/messages/{id}/attachments` | the message's attachments: `part`, `filename`, `mime_type`, `size` |
+| `POST /v1/{p}/messages/{id}/attachments/{part}` | saves it as `/var/lib/google-gateway-attachments/{p}/{id}/<name>`, returns `path` |
 | `GET`/`PUT /v1/{p}/rules` `{text, examples}` | the reader's rules, versioned |
 | `PUT /v1/{p}/loops` `{loops: [{id, service, what, due}]}` | open loops for `relates_to` |
 | `GET /v1/{p}/filters`, `POST /v1/{p}/filters/propose` `{spec, apply_existing, reason}` | filters; a new one waits for approval |
@@ -76,7 +85,7 @@ Unix socket `/run/google-gateway/api.sock`, group-readable by the agents.
 
 ```nix
 {
-  inputs.google-gateway.url = "github:geningdm-lab/google-gateway/v0.1.1";
+  inputs.google-gateway.url = "github:geningdm-lab/google-gateway/v0.2.0";
 
   # in a host
   imports = [ google-gateway.nixosModules.default ];
@@ -89,7 +98,8 @@ Unix socket `/run/google-gateway/api.sock`, group-readable by the agents.
 
 Options: `readerAgent` (`mail-reader`), `openclawUrl`, `socketGroup`
 (`openclaw`), `pollMinutes`, `digestHour`, `timezone`, `taxonomyFile` (default
-`google_gateway/taxonomy.json`), `environmentFile`
+`google_gateway/taxonomy.json`), `attachmentMaxMB` (25), `attachmentsMaxAge`
+(`7d`, systemd-tmpfiles age for saved attachments), `environmentFile`
 (`/var/lib/google-gateway/secrets.env`, needs `OPENCLAW_GATEWAY_PASSWORD`,
 `OPENCLAW_HOOKS_TOKEN`, `TELEGRAM_BOT_TOKEN`; the unit waits for it).
 
