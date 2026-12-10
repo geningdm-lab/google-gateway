@@ -44,6 +44,8 @@ def build(config):
         if not store.credentials_path().exists():
             logging.warning("%s: no Google token yet, skipped (run: google-gateway auth %s ...)", name, name)
             continue
+        profile_config = {**profile_config, "attachments_dir": config.get("attachments_dir"),
+                          "attachment_max_mb": config.get("attachment_max_mb", 25)}
         profiles[name] = Profile(name, profile_config, taxonomy, store, Google(store.credentials()), openclaw, bot)
     return profiles, bot
 

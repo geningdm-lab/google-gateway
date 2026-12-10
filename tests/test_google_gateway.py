@@ -5,7 +5,10 @@ the main agent's requests cannot get past the taxonomy, archive protection,
 the API allowlist or the person's Telegram button."""
 
 import base64
+import email
+import email.policy
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -17,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from google_gateway import mail, policy  # noqa: E402
-from google_gateway.google import GMAIL, Google, GoogleError  # noqa: E402
+from google_gateway.google import ALLOWED_RE, GMAIL, UPLOAD, Google, GoogleError  # noqa: E402
 from google_gateway.policy import PolicyError  # noqa: E402
 from google_gateway.server import Gateway, Handler, UnixServer  # noqa: E402
 from google_gateway.service import Profile  # noqa: E402
@@ -56,6 +59,21 @@ class FakeGoogle:
         self.filters_created = []
         self.sent = []
         self.drafts = {}
+        self.created_labels = []
+        self.uploaded = []
+        self.attachment_data = {}
+
+    def create_label(self, name):
+        if name in self.ids:
+            raise GoogleError(409, "Label name exists or conflicts")
+        label = {"name": name, "id": f"Label_new{len(self.created_labels)}"}
+        self.label_list.append(label)
+        self.ids[name] = label["id"]
+        self.created_labels.append(name)
+        return label
+
+    def attachment(self, message_id, attachment_id):
+        return self.attachment_data[attachment_id]
 
     def profile(self):
         return {"historyId": "900", "emailAddress": "dima@example.com"}
@@ -91,6 +109,14 @@ class FakeGoogle:
     def create_draft(self, raw, thread_id=None):
         self.drafts["d1"] = {"id": "d1", "message": gmail_message("m-draft", ["DRAFT"], subject="Re: Счёт")}
         return {"id": "d1"}
+
+    def upload_draft(self, mime_bytes, thread_id=None):
+        self.uploaded.append((mime_bytes, thread_id))
+        message = gmail_message("m-draft", ["DRAFT"], subject="Перевод")
+        message["payload"]["parts"].append({"partId": "1", "mimeType": "application/pdf", "filename": "перевод.pdf",
+                                            "body": {"attachmentId": "a", "size": 3 * 1024 * 1024}})
+        self.drafts["d2"] = {"id": "d2", "message": message}
+        return {"id": "d2"}
 
     def draft(self, draft_id):
         return self.drafts[draft_id]
@@ -137,6 +163,10 @@ class Base(unittest.TestCase):
                                         "telegram_user_id": DIMA}, TAXONOMY, self.store,
                                self.google, self.openclaw, self.bot, clock=lambda: 1000.0)
         self.profile.spawn = lambda work: work()
+
+    def store_state(self, **values):
+        with self.store.update() as state:
+            state.update(values)
 
 
 class PolicyTests(unittest.TestCase):
@@ -205,6 +235,169 @@ class AllowlistTests(unittest.TestCase):
                              ("POST", "/settings/forwardingAddresses"), ("PUT", "/settings/autoForwarding")):
             with self.assertRaises(PermissionError, msg=path):
                 client.call(method, GMAIL + path)
+
+
+    def test_labels_may_be_created_and_attachments_read(self):
+        def allowed(method, url):
+            return any(m == method and pattern.match(url) for m, pattern in ALLOWED_RE)
+
+        self.assertTrue(allowed("POST", GMAIL + "/labels"))
+        self.assertTrue(allowed("GET", GMAIL + "/messages/abc/attachments/ANGjdJ-x_1"))
+        self.assertFalse(allowed("DELETE", GMAIL + "/labels/Label_1"))
+        self.assertFalse(allowed("PUT", GMAIL + "/labels/Label_1"))
+        self.assertFalse(allowed("GET", GMAIL + "/messages/abc/attachments/../../profile"))
+        self.assertTrue(allowed("POST", UPLOAD + "/drafts"))
+        self.assertFalse(allowed("POST", UPLOAD + "/drafts/send"))
+        self.assertFalse(allowed("POST", UPLOAD + "/messages/send"))
+
+
+class LabelTests(Base):
+    def drop(self, *names):
+        self.google.label_list = [label for label in self.google.label_list if label["name"] not in names]
+        for name in names:
+            self.google.ids.pop(name)
+
+    def test_missing_taxonomy_labels_are_created_parents_first(self):
+        self.drop("Area/Work", "Area/Work/Tabby", "Action/Reply")
+        self.assertEqual(self.profile.ensure_labels(), ["Action/Reply", "Area/Work", "Area/Work/Tabby"])
+        self.assertEqual(self.profile.ensure_labels(), [])
+
+    def test_a_taxonomy_label_is_created_when_first_used(self):
+        self.drop("Area/Work")
+        self.google.messages["m1"] = gmail_message("m1", ["INBOX"])
+        self.profile.change_labels("m1", ["Area/Work"], [])
+        self.assertEqual(self.google.created_labels, ["Area/Work"])
+        self.assertIn(self.google.ids["Area/Work"], self.google.messages["m1"]["labelIds"])
+
+    def test_labels_outside_the_taxonomy_are_never_created(self):
+        with self.assertRaises(PolicyError):
+            self.profile.label_id("Area/Secret")
+        self.assertEqual(self.google.created_labels, [])
+
+    def test_a_label_made_meanwhile_is_not_an_error(self):
+        self.drop("Area/Work")
+        create = self.google.create_label
+
+        def race(name):
+            create(name)
+            raise GoogleError(409, "Label name exists or conflicts")
+
+        self.google.create_label = race
+        self.profile.ensure_labels()
+        self.assertEqual(self.profile.label_id("Area/Work"), self.google.ids["Area/Work"])
+
+
+def with_attachments(message_id, *files):
+    message = gmail_message(message_id, ["INBOX"])
+    for i, (name, data, inline) in enumerate(files, start=1):
+        body = {"size": len(data)}
+        if inline:
+            body["data"] = base64.urlsafe_b64encode(data).decode()
+        else:
+            body["attachmentId"] = f"att{i}"
+        message["payload"]["parts"].append({"partId": str(i), "mimeType": "application/pdf",
+                                            "filename": name, "body": body})
+    return message
+
+
+class AttachmentTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.files = Path(tempfile.mkdtemp())
+        self.profile.attachments_dir = str(self.files)
+        self.google.attachment_data = {"att1": b"%PDF-1", "att2": b"%PDF-2"}
+        self.google.messages["m1"] = with_attachments(
+            "m1", ("Счёт.pdf", b"%PDF-1", False), ("../../.ssh/authorized_keys", b"%PDF-2", False),
+            ("small.txt", b"inline", True))
+
+    def test_listing_names_parts_not_attachment_ids(self):
+        listed = self.profile.attachments("m1")["attachments"]
+        self.assertEqual([(a["part"], a["filename"], a["size"]) for a in listed],
+                         [("1", "Счёт.pdf", 6), ("2", "../../.ssh/authorized_keys", 6), ("3", "small.txt", 6)])
+
+    def test_saved_files_stay_in_the_profile_directory_and_are_group_readable(self):
+        saved = self.profile.save_attachment("m1", "1")
+        self.assertEqual(Path(saved["path"]), self.files / "dima" / "m1" / "Счёт.pdf")
+        self.assertEqual(Path(saved["path"]).read_bytes(), b"%PDF-1")
+        self.assertEqual(os.stat(saved["path"]).st_mode & 0o777, 0o640)
+        self.assertEqual(os.stat(self.files / "dima" / "m1").st_mode & 0o777, 0o750)
+        evil = Path(self.profile.save_attachment("m1", "2")["path"])
+        self.assertEqual(evil, self.files / "dima" / "m1" / "authorized_keys")
+        self.assertEqual(Path(self.profile.save_attachment("m1", "3")["path"]).read_bytes(), b"inline")
+
+    def test_same_name_different_file_gets_its_part_id(self):
+        self.google.messages["m2"] = with_attachments("m2", ("a.pdf", b"%PDF-1", False), ("a.pdf", b"%PDF-2", False))
+        first = self.profile.save_attachment("m2", "1")["path"]
+        second = self.profile.save_attachment("m2", "2")["path"]
+        self.assertEqual((Path(first).name, Path(second).name), ("a.pdf", "a-2.pdf"))
+        self.assertEqual(self.profile.save_attachment("m2", "1")["path"], first)
+
+    def test_refusals(self):
+        self.profile.attachment_max_bytes = 5
+        with self.assertRaisesRegex(PolicyError, "larger"):
+            self.profile.save_attachment("m1", "1")
+        self.profile.attachment_max_bytes = 100
+        with self.assertRaisesRegex(PolicyError, "no attachment"):
+            self.profile.save_attachment("m1", "9")
+        self.store_state(withheld=["m1"])
+        with self.assertRaisesRegex(PolicyError, "withheld"):
+            self.profile.attachments("m1")
+        self.profile.attachments_dir = None
+        with self.assertRaisesRegex(PolicyError, "not enabled"):
+            self.profile.save_attachment("m1", "1")
+        self.assertEqual(list(self.files.iterdir()), [])
+
+
+class OutgoingTests(Base):
+    def file(self, name, data, mime=None):
+        item = {"filename": name, "data_base64": base64.b64encode(data).decode()}
+        if mime:
+            item["mime_type"] = mime
+        return item
+
+    def test_draft_carries_files_as_mime_parts(self):
+        self.google.attachment_data = {"att1": b"%PDF-orig"}
+        self.google.messages["m1"] = with_attachments("m1", ("Договор.pdf", b"%PDF-orig", False))
+        reply = self.profile.create_draft("Перевод во вложении", to=["a@b.example"], attachments=[
+            self.file("../../перевод.docx", b"PK\x03\x04docx"),
+            self.file("notes.txt", b"hi", mime="text/plain; evil=1"),
+            {"message_id": "m1", "part": "1"},
+        ])
+        self.assertEqual([(a["filename"], a["mime_type"]) for a in reply["attachments"]], [
+            ("перевод.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            ("notes.txt", "text/plain"), ("Договор.pdf", "application/pdf")])
+        raw, _ = self.google.uploaded[0]
+        message = email.message_from_bytes(raw, policy=email.policy.default)
+        self.assertEqual(message.get_content_type(), "multipart/mixed")
+        self.assertEqual(message.get_body().get_content().strip(), "Перевод во вложении")
+        parts = list(message.iter_attachments())
+        self.assertEqual([p.get_filename() for p in parts], ["перевод.docx", "notes.txt", "Договор.pdf"])
+        self.assertEqual(parts[0].get_content(), b"PK\x03\x04docx")
+        self.assertEqual(parts[2].get_content(), b"%PDF-orig")
+
+    def test_without_files_the_draft_is_plain(self):
+        self.profile.create_draft("hi", to=["a@b.example"])
+        self.assertEqual(self.google.uploaded, [])
+
+    def test_refusals(self):
+        self.profile.attachment_max_bytes = 10
+        with self.assertRaisesRegex(PolicyError, "more than 10 bytes"):
+            self.profile.create_draft("x", to=["a@b.example"],
+                                      attachments=[self.file("a.bin", b"123456"), self.file("b.bin", b"123456")])
+        for bad, reason in (([{"filename": "a", "data_base64": "не base64"}], "not base64"),
+                            ([self.file("a", b"")], "empty"),
+                            ([self.file("a", b"1")] * 11, "up to 10"),
+                            ("/etc/passwd", "must be a list"),
+                            ([{"path": "/var/lib/google-gateway/dima/google-token.json"}], "not base64|empty")):
+            with self.assertRaisesRegex(PolicyError, reason):
+                self.profile.create_draft("x", to=["a@b.example"], attachments=bad)
+        self.assertEqual(self.google.uploaded, [])
+
+    def test_the_approval_lists_the_files(self):
+        self.profile.create_draft("x", to=["a@b.example"], attachments=[self.file("a.pdf", b"%PDF")])
+        self.profile.request_send("d2")
+        text = self.bot.asked[-1][1]
+        self.assertIn("Вложения:\n- перевод.pdf (3.0 МБ)", text)
 
 
 class PollTests(Base):
@@ -287,10 +480,6 @@ class PollTests(Base):
         answer = self.profile.ask(["m1"], "Сколько платить?")
         self.assertNotIn("evil", answer["answer"])
         self.assertIn("<<<EMAIL", self.openclaw.tasks[-1])
-
-    def store_state(self, **values):
-        with self.store.update() as state:
-            state.update(values)
 
 
 class ApprovalTests(Base):
@@ -391,6 +580,27 @@ class ServerTests(Base):
         status, reply = request("PUT", "/v1/dima/rules", {"text": "Банки в Finance", "examples": []})
         self.assertEqual((status, reply), (200, {"ok": True}))
         self.assertEqual(request("GET", "/v1/dima/rules")[1]["rules"]["text"], "Банки в Finance")
+
+        self.profile.attachments_dir = tempfile.mkdtemp()
+        self.google.attachment_data = {"att1": b"%PDF"}
+        self.google.messages["m2"] = with_attachments("m2", ("bill.pdf", b"%PDF", False))
+        status, reply = request("GET", "/v1/dima/messages/m2/attachments")
+        self.assertEqual((status, reply["attachments"][0]["part"]), (200, "1"))
+        status, reply = request("POST", "/v1/dima/messages/m2/attachments/1")
+        self.assertEqual((status, Path(reply["path"]).read_bytes()), (200, b"%PDF"))
+        self.assertEqual(request("POST", "/v1/dima/messages/m2/attachments/..%2F1")[0], 404)
+
+        big = {"body": "x", "to": ["a@b.example"],
+               "attachments": [{"filename": "big.bin", "data_base64": base64.b64encode(b"0" * 1_500_000).decode()}]}
+        status, reply = request("POST", "/v1/dima/drafts", big)
+        self.assertEqual((status, reply["attachments"][0]["size"]), (200, 1_500_000))
+        with socket.socket(socket.AF_UNIX) as sock:  # the size is refused before the body is read
+            sock.connect(str(path))
+            sock.sendall(b"PUT /v1/dima/rules HTTP/1.0\r\nContent-Length: 1100000\r\n\r\n")
+            raw = b""
+            while chunk := sock.recv(65536):
+                raw += chunk
+            self.assertIn(b"request too large", raw)
 
 
 class MailTests(unittest.TestCase):

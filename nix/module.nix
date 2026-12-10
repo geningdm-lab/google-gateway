@@ -8,6 +8,8 @@ self:
 let
   cfg = config.services.google-gateway;
   state = "/var/lib/google-gateway";
+  # Saved attachments: owned by the gateway, group-readable by the agents.
+  attachments = "/var/lib/google-gateway-attachments";
   configFile = pkgs.writeText "google-gateway.json" (builtins.toJSON ({
     socket = "/run/google-gateway/api.sock";
     state_dir = state;
@@ -15,6 +17,8 @@ let
     reader_agent = cfg.readerAgent;
     poll_minutes = cfg.pollMinutes;
     digest_hour = cfg.digestHour;
+    attachments_dir = attachments;
+    attachment_max_mb = cfg.attachmentMaxMB;
     inherit (cfg) timezone profiles;
   } // lib.optionalAttrs (cfg.taxonomyFile != null) { taxonomy_file = "${cfg.taxonomyFile}"; }));
   env = {
@@ -60,6 +64,16 @@ in
       default = null;
       description = "Labels the gateway may set; null uses the package's taxonomy.json.";
     };
+    attachmentMaxMB = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 25;
+      description = "Largest attachment the gateway saves for the agents, and the most files one draft may carry, in MiB.";
+    };
+    attachmentsMaxAge = lib.mkOption {
+      type = lib.types.str;
+      default = "7d";
+      description = "systemd-tmpfiles age after which saved attachments are deleted.";
+    };
     environmentFile = lib.mkOption {
       type = lib.types.str;
       default = "${state}/secrets.env";
@@ -88,6 +102,8 @@ in
       home = state;
     };
     environment.systemPackages = [ cli ];
+    # setgid: files under it keep the socket group, so the agents can read them.
+    systemd.tmpfiles.rules = [ "d ${attachments} 2750 google-gw ${cfg.socketGroup} ${cfg.attachmentsMaxAge}" ];
 
     systemd.services.google-gateway = {
       description = "Google gateway for OpenClaw agents";
@@ -106,6 +122,7 @@ in
         EnvironmentFile = cfg.environmentFile;
         StateDirectory = "google-gateway";
         StateDirectoryMode = "0700";
+        ReadWritePaths = [ attachments ];
         RuntimeDirectory = "google-gateway";
         RuntimeDirectoryMode = "0750";
         UMask = "0077";

@@ -67,6 +67,47 @@ def body_text(message, limit=BODY_LIMIT):
     return text[:limit]
 
 
+def attachments(message):
+    """Parts with a file name, as {part, filename, mime_type, size}. The part id
+    names an attachment: Gmail's attachmentId changes on every fetch."""
+    out = []
+
+    def walk(part):
+        if part.get("filename"):
+            out.append({"part": part.get("partId", ""), "filename": part["filename"],
+                        "mime_type": part.get("mimeType", ""), "size": int(part.get("body", {}).get("size", 0))})
+        for child in part.get("parts", []) or []:
+            walk(child)
+
+    walk(message.get("payload", {}))
+    return out
+
+
+def find_part(message, part_id):
+    def walk(part):
+        if part.get("partId") == part_id and part.get("filename"):
+            return part
+        for child in part.get("parts", []) or []:
+            found = walk(child)
+            if found:
+                return found
+        return None
+
+    return walk(message.get("payload", {}))
+
+
+def safe_filename(name, fallback):
+    """A file name that stays inside its directory: no path, no control
+    characters, no leading dot, at most 120 characters."""
+    name = re.split(r"[/\\]", str(name or ""))[-1]
+    name = "".join(ch if ch.isprintable() else "_" for ch in name)
+    name = re.sub(r"[^\w.\- ()+,=@\[\]]", "_", name).strip(" .")
+    if len(name) > 120:
+        stem, dot, ext = name.rpartition(".")
+        name = (stem[:110] + dot + ext[:9]) if dot and len(ext) <= 9 else name[:120]
+    return name or fallback
+
+
 def link(message_id):
     return f"https://mail.google.com/mail/u/0/#all/{message_id}"
 
@@ -88,7 +129,8 @@ def card(message):
     }
 
 
-def build_draft(sender, to, subject, body, cc=None, reply_headers=None):
+def build_message(sender, to, subject, body, cc=None, reply_headers=None, attachments=()):
+    """RFC 822 bytes. attachments: (filename, mime_type, data) each."""
     msg = email.message.EmailMessage()
     msg["From"] = sender
     msg["To"] = ", ".join(to)
@@ -101,7 +143,14 @@ def build_draft(sender, to, subject, body, cc=None, reply_headers=None):
             msg["In-Reply-To"] = original
             msg["References"] = (reply_headers.get("references", "") + " " + original).strip()
     msg.set_content(body)
-    return base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    for filename, mime_type, data in attachments:
+        maintype, _, subtype = mime_type.partition("/")
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+    return msg.as_bytes()
+
+
+def build_draft(sender, to, subject, body, cc=None, reply_headers=None):
+    return base64.urlsafe_b64encode(build_message(sender, to, subject, body, cc, reply_headers)).decode()
 
 
 def reply_target(h):

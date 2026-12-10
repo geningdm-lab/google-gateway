@@ -16,6 +16,7 @@ from .google import GoogleError
 from .policy import PolicyError
 
 log = logging.getLogger("google-gateway")
+MAX_UPLOAD_REQUEST = 40_000_000
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -26,6 +27,8 @@ class Handler(BaseHTTPRequestHandler):
         ("GET", r"/v1/(?P<p>\w+)/search", "search"),
         ("POST", r"/v1/(?P<p>\w+)/ask", "ask"),
         ("POST", r"/v1/(?P<p>\w+)/labels", "labels"),
+        ("GET", r"/v1/(?P<p>\w+)/messages/(?P<id>[A-Za-z0-9]+)/attachments", "attachments"),
+        ("POST", r"/v1/(?P<p>\w+)/messages/(?P<id>[A-Za-z0-9]+)/attachments/(?P<part>[0-9.]+)", "save_attachment"),
         ("GET", r"/v1/(?P<p>\w+)/rules", "get_rules"),
         ("PUT", r"/v1/(?P<p>\w+)/rules", "put_rules"),
         ("PUT", r"/v1/(?P<p>\w+)/loops", "put_loops"),
@@ -59,7 +62,8 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
             length = int(self.headers.get("Content-Length") or 0)
             if length:
-                if length > 1_000_000:
+                # Drafts may carry attachments as base64 (25 MB of files is about 34 MB).
+                if length > (MAX_UPLOAD_REQUEST if name == "create_draft" else 1_000_000):
                     raise PolicyError("request too large")
                 body = json.loads(self.rfile.read(length))
             profile = None
@@ -121,6 +125,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_labels(self, profile, args, query, body):
         return profile.change_labels(body["message_id"], body.get("add", []), body.get("remove", []))
 
+    def do_attachments(self, profile, args, query, body):
+        return profile.attachments(args["id"])
+
+    def do_save_attachment(self, profile, args, query, body):
+        return profile.save_attachment(args["id"], args["part"])
+
     def do_get_rules(self, profile, args, query, body):
         state = profile.store.read()
         return {"rules": state["rules"], "loops": state["loops"]}
@@ -142,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_create_draft(self, profile, args, query, body):
         return profile.create_draft(body["body"], body.get("to"), body.get("cc"),
-                                    body.get("subject"), body.get("reply_to"))
+                                    body.get("subject"), body.get("reply_to"), body.get("attachments"))
 
     def do_request_send(self, profile, args, query, body):
         return profile.request_send(args["id"])
@@ -179,6 +189,12 @@ class Gateway:
         return result
 
     def _poll_loop(self):
+        # Off the start path: a slow Google must not hold up READY.
+        for profile in self.profiles.values():
+            try:
+                profile.ensure_labels()
+            except Exception:
+                log.exception("%s: could not check taxonomy labels", profile.name)
         while True:
             for profile in self.profiles.values():
                 try:
